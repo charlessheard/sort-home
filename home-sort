@@ -1,0 +1,301 @@
+#!/usr/bin/env python3
+# Robust and Configurable File Mover/Backup Script
+# Uses safe copy-and-verify logic, checks mounted destination, and is configurable.
+
+import os
+import shutil
+import subprocess
+import logging
+import hashlib
+import argparse
+import sys
+from datetime import datetime
+
+# --- Configuration Constants (Can be moved to a config file later) ---
+DEFAULT_SOURCE_DIR = "/home/carlos"
+DEFAULT_TARGET_BASE_DIR = "/run/media/carlos/nvme/Media"
+DEFAULT_CATEGORIES = {"Pictures", "Documents", "Videos", "Music"}
+STRAY_FILE_EXTENSIONS = ('.txt', '.csv', '.docx', '.pdf', '.jpg', '.jpeg', '.png')
+STRAY_CATEGORY = "Other_Stray_Files"
+
+# --- Utility Functions ---
+
+def setup_logging(log_base_dir, log_level):
+    """Sets up logging to both file and console."""
+    # Ensure log directory exists (if different from home)
+    os.makedirs(log_base_dir, exist_ok=True)
+    log_filename = os.path.join(log_base_dir, f"backup_log_{datetime.now().strftime('%Y%m%d_%H%M%S')}.log")
+
+    logger = logging.getLogger(__name__)
+    logger.setLevel(log_level)
+    logger.handlers.clear()
+
+    # Formatter
+    formatter = logging.Formatter('[%(asctime)s] %(levelname)s: %(message)s', datefmt='%Y-%m-%d %H:%M:%S')
+
+    # 1. File Handler
+    file_handler = logging.FileHandler(log_filename)
+    file_handler.setLevel(log_level)
+    file_handler.setFormatter(formatter)
+    logger.addHandler(file_handler)
+
+    # 2. Console Handler
+    console_handler = logging.StreamHandler()
+    console_handler.setLevel(log_level)
+    console_handler.setFormatter(formatter)
+    logger.addHandler(console_handler)
+
+    return logger, log_filename
+
+def play_sound(sound_file):
+    """Plays a WAV file using the `aplay` command."""
+    if not sound_file or not os.path.exists(sound_file):
+        logging.warning(f"Sound file not found or path empty: {sound_file}")
+        return
+
+    try:
+        # Use shell=False for safety
+        subprocess.run(["aplay", sound_file], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        logging.debug(f"Played sound: {sound_file}")
+    except FileNotFoundError:
+        logging.warning("`aplay` command not found. Cannot play audio notifications.")
+    except subprocess.CalledProcessError as e:
+        logging.error(f"Failed to play sound {sound_file}: {e}")
+    except Exception as e:
+        logging.error(f"Unexpected error playing sound: {e}")
+
+def create_target_directory(target_dir):
+    """Creates the target directory if it doesn't exist."""
+    try:
+        if not os.path.exists(target_dir):
+            os.makedirs(target_dir, exist_ok=True)
+            logging.info(f"Created directory: {target_dir}")
+    except Exception as e:
+        logging.error(f"Failed to create directory {target_dir}: {e}")
+
+def calculate_sha256(filepath):
+    """Calculates the SHA256 hash of a file."""
+    hasher = hashlib.sha256()
+    try:
+        with open(filepath, 'rb') as f:
+            while chunk := f.read(4096):
+                hasher.update(chunk)
+        return hasher.hexdigest()
+    except Exception as e:
+        logging.error(f"Error calculating hash for {os.path.basename(filepath)}: {e}")
+        return None
+
+def safe_move_file(src_file, dst_file):
+    """
+    Safely moves a file using the copy-verify-delete pattern.
+    Verification uses both size and SHA256 checksums.
+    """
+    try:
+        if not os.path.exists(src_file):
+            logging.error(f"Source file doesn't exist: {src_file}")
+            return False
+        if not os.access(src_file, os.R_OK):
+            logging.error(f"Cannot read source file: {src_file}")
+            return False
+
+        file_size = os.path.getsize(src_file)
+        logging.info(f"Moving {os.path.basename(src_file)} ({file_size} bytes)")
+
+        # 1. Calculate Source Hash
+        src_hash = calculate_sha256(src_file)
+        if not src_hash:
+            return False
+
+        # 2. Copy file (shutil.copy2 preserves metadata)
+        shutil.copy2(src_file, dst_file)
+
+        # 3. Calculate Destination Hash
+        dst_hash = calculate_sha256(dst_file)
+
+        # 4. Verify copy
+        if os.path.getsize(dst_file) == file_size and src_hash == dst_hash:
+            # 5. Atomic Delete (only remove after successful copy verification)
+            os.remove(src_file)
+            logging.info(f"SUCCESS: Moved and verified {os.path.basename(src_file)}")
+            return True
+        else:
+            logging.error(f"Copy verification failed for {os.path.basename(src_file)}. (Size or Hash mismatch)")
+
+            # Clean up the failed copy
+            if os.path.exists(dst_file):
+                os.remove(dst_file)
+            return False
+
+    except Exception as e:
+        logging.error(f"Error moving {os.path.basename(src_file)}: {e}")
+        return False
+
+def check_target_filesystem(source_dir, target_base_dir):
+    """
+    CRITICAL SAFETY CHECK: Ensures the target directory is on a different
+    filesystem (e.g., a mounted drive) than the source directory.
+    """
+    try:
+        # Get the device ID for the source and target filesystems
+        source_dev = os.stat(source_dir).st_dev
+        target_dev = os.stat(target_base_dir).st_dev
+
+        if source_dev == target_dev:
+            logging.critical(
+                f"SAFETY WARNING: Source and Target directories are on the SAME filesystem (Device ID: {source_dev}). "
+                "Files may be moved *locally* instead of to a different backup drive. Aborting for safety."
+            )
+            return False
+
+        logging.info(f"Source and Target are on different filesystems (Source Dev: {source_dev}, Target Dev: {target_dev}). Safety check passed.")
+        return True
+    except FileNotFoundError:
+        logging.critical(f"Backup target base directory does not exist: {target_base_dir}. Aborting.")
+        return False
+    except Exception as e:
+        logging.critical(f"Unexpected error during filesystem check: {e}. Aborting.")
+        return False
+
+def move_files(source_dir, target_base_dir, category):
+    """Moves files from the source sub-directory to the target sub-directory."""
+    source_path = os.path.join(source_dir, category)
+    target_path = os.path.join(target_base_dir, category)
+
+    logging.info(f"\n--- Processing category: {category} ---")
+    logging.debug(f"Source: {source_path}, Target: {target_path}")
+
+    create_target_directory(target_path)
+
+    if not os.path.exists(source_path):
+        logging.warning(f"Source directory does not exist: {source_path}")
+        return 0, 0, 0
+
+    files_moved = 0
+    files_failed = 0
+    files_skipped = 0
+
+    try:
+        for file in os.listdir(source_path):
+            src_file = os.path.join(source_path, file)
+            dst_file = os.path.join(target_path, file)
+
+            if os.path.isdir(src_file):
+                logging.debug(f"Skipping directory: {file}")
+                files_skipped += 1
+                continue
+
+            if safe_move_file(src_file, dst_file):
+                files_moved += 1
+            else:
+                files_failed += 1
+    except Exception as e:
+        logging.error(f"Error listing files in {source_path}: {e}")
+        files_failed += 1 # Indicate a failure occurred
+
+    logging.info(f"Category {category} completed: {files_moved} moved, {files_failed} failed, {files_skipped} skipped")
+    return files_moved, files_failed, files_skipped
+
+def move_stray_files(home_dir, target_base_dir):
+    """Moves files matching common extensions found directly in the home directory."""
+    target_path = os.path.join(target_base_dir, STRAY_CATEGORY)
+    create_target_directory(target_path)
+
+    logging.info(f"\n--- Processing Stray Files in {home_dir} ---")
+
+    stray_moved = 0
+    stray_failed = 0
+
+    for item in os.listdir(home_dir):
+        file_path = os.path.join(home_dir, item)
+        # Check if it's a file and matches a common extension
+        if os.path.isfile(file_path) and item.lower().endswith(STRAY_FILE_EXTENSIONS):
+            dst_file = os.path.join(target_path, item)
+
+            if safe_move_file(file_path, dst_file):
+                stray_moved += 1
+            else:
+                stray_failed += 1
+
+    logging.info(f"Stray files completed: {stray_moved} moved, {stray_failed} failed.")
+    return stray_moved, stray_failed
+
+def parse_args():
+    """Handles command-line arguments for configuration."""
+    parser = argparse.ArgumentParser(description="Robust File Mover and Backup Tool.")
+    parser.add_argument('-s', '--source', default=DEFAULT_SOURCE_DIR, help="Base source directory (e.g., /home/user)")
+    parser.add_argument('-t', '--target', default=DEFAULT_TARGET_BASE_DIR, help="Base target directory (e.g., /mnt/backup_drive)")
+    parser.add_argument('-v', '--verbose', action='store_true', help="Enable DEBUG logging level.")
+
+    # Sound file arguments
+    parser.add_argument('--sound-start', default=None, help="Path to start WAV sound file.")
+    parser.add_argument('--sound-success', default=None, help="Path to success WAV sound file.")
+    parser.add_argument('--sound-error', default=None, help="Path to error WAV sound file.")
+
+    return parser.parse_args()
+
+def main():
+    args = parse_args()
+
+    # Determine logging level
+    log_level = logging.DEBUG if args.verbose else logging.INFO
+    logger, log_filename = setup_logging(args.source, log_level)
+
+    source_dir = args.source
+    media_dir = args.target
+
+    logger.info("=== Backup Script Started ===")
+    logger.info(f"Source directory: {source_dir}")
+    logger.info(f"Backup destination: {media_dir}")
+    logger.info(f"Log file: {log_filename}")
+
+    # Use arguments for sounds, falling back to original hardcoded values if not provided via CLI
+    start_sound = args.sound_start or "/home/carlos/wav/audio4.wav"
+    success_sound = args.sound_success or "/home/carlos/wav/transfer.wav"
+    error_sound = args.sound_error or "/home/carlos/wav/backupoffline.wav"
+
+    try:
+        # CRITICAL SAFETY CHECK
+        if not check_target_filesystem(source_dir, media_dir):
+            play_sound(error_sound)
+            sys.exit(1)
+
+        play_sound(start_sound)
+
+        total_moved = 0
+        total_failed = 0
+        total_skipped = 0
+
+        # 1. Move files from configured categories
+        for category in DEFAULT_CATEGORIES:
+            moved, failed, skipped = move_files(source_dir, media_dir, category)
+            total_moved += moved
+            total_failed += failed
+            total_skipped += skipped
+
+        # 2. Move files from the home directory root
+        stray_moved, stray_failed = move_stray_files(source_dir, media_dir)
+        total_moved += stray_moved
+        total_failed += stray_failed
+
+        # --- Summary and Final Alerting ---
+        logger.info("\n=== Backup Summary ===")
+        logger.info(f"Total files moved: {total_moved}")
+        logger.info(f"Total files failed: {total_failed}")
+
+        if total_failed == 0:
+            logger.info("SUCCESS: All files moved successfully! 🎉")
+            play_sound(success_sound)
+        else:
+            logger.warning(f"COMPLETED WITH ERRORS: {total_failed} files failed to move. ⚠️")
+            # Play error sound for failed operations
+            play_sound(error_sound)
+
+        logger.info("=== Backup Script Finished ===")
+
+    except Exception as e:
+        logger.critical(f"FATAL ERROR during backup operation: {e}")
+        play_sound(error_sound)
+        sys.exit(1)
+
+if __name__ == "__main__":
+    main()
